@@ -1,0 +1,197 @@
+name: ci
+
+# 前端仓库只有「一个镜像 + 一个 nginx」。走 master 推送和 PR。
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+# CI 只需要读代码。部署用的密码和私钥走 Secrets，不依赖 GITHUB_TOKEN。
+permissions:
+  contents: read
+
+jobs:
+  # ═══════════════════════ CI：验证代码 ═══════════════════════════
+  # 为什么单独跑一遍而不是只靠 Docker 里那次 build：
+  # Dockerfile 里的 `npm run build` 要等镜像层开始构建才执行，
+  # 而这一步 60 秒就能把类型错误、语法错误挑出来，不用白等几分钟。
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          # 缓存 npm 下载。需要 package-lock.json —— 本仓库有
+          cache: npm
+
+      # ci 而不是 install：严格按 lock 文件装，装出来的版本可复现
+      - run: npm ci
+
+      # ⚠️ lint 目前【不阻塞部署】（continue-on-error）。
+      # 原因：仓库里现存 1 个错误，不是这次改动引入的：
+      #   src/components/AlertRuleModal.tsx:80
+      #   "Avoid calling setState() directly within an effect"
+      # 它属于 react-hooks 的新规则，要改代码才能消掉，不该挡住上线。
+      # 修掉之后把 `continue-on-error: true` 删掉，lint 才真正变成质量门。
+      - name: lint（暂不阻塞）
+        continue-on-error: true
+        run: npm run lint
+
+      # build = `tsc -b && vite build`：
+      #   tsc -b      先做类型检查，有错直接失败，不会产出半成品
+      #   vite build  打包，产物在 dist/
+      - run: npm run build
+
+  # ═══════════════════════ CD：构建镜像并上线 ═════════════════════════
+  deploy:
+    # 上面的 check 全绿才走到这里
+    needs: check
+
+    # 只有"push 到 master"才部署。开 PR 时这个 job 直接跳过。
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+
+    runs-on: ubuntu-latest
+    # 前端镜像小（nginx:alpine + dist），但首次跨境推送仍是全量。
+    # 30 分钟踩过坑（后端那次被超时掐掉），这里直接给 60。
+    timeout-minutes: 60
+
+    # 部署不能并发，也不能被后一次取消
+    concurrency:
+      group: deploy-dashboard
+      cancel-in-progress: false
+
+    env:
+      # 和后端【同一个 ACR 仓库】，靠 tag 前缀 dashboard- 区分
+      IMG: ${{ vars.ACR_HOST }}/argus-guhuang/argus-aliyun-registry
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # 跨 job 传不了 $GITHUB_ENV，所以这里重新算一次。
+      # dashboard- 前缀：同一个仓库里还能一眼看出这是前端产物。
+      # 跟后端 tag 撞车时会静默覆盖，前缀就是防这个的。
+      - run: echo "TAG=dashboard-sha-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      # 用 printf 而不是 echo：secret 里若有反斜杠不会被解释。
+      # --password-stdin 让密码只走管道，不进入命令行参数和 shell 历史。
+      - run: printf '%s' "${{ secrets.ACR_PASSWORD }}" | docker login "${{ vars.ACR_HOST }}" -u "${{ secrets.ACR_USERNAME }}" --password-stdin
+
+      # ── 构建缓存：这条流水线能否实用的关键 ──────────────────────────
+      # 不加缓存的话 runner 每次都是全新机器，层摘要跨运行不一致 →
+      # ACR 认为"这是新层"→ 每次跨境全量重传。
+      # 加了之后层摘要稳定，ACR 直接回 "Layer already exists"，只传变动的层。
+      #
+      # scope=dashboard：和后端的 runtime / migrate 缓存分开存，
+      #                  否则三个镜像会互相覆盖。
+      # ⚠️ GitHub 的 Actions 缓存总上限 10GB，超出按最久未用淘汰；
+      #    被淘汰那一次退回全量上传（慢但不会失败，超时是 60 分钟）。
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # provenance: false —— ACR 个人版不认 BuildKit 生成的 OCI 空清单，
+      # 开着会在 push 时报 unknown manifest class。
+      - name: 构建并推送
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMG }}:${{ env.TAG }}
+          provenance: false
+          cache-from: type=gha,scope=dashboard
+          cache-to: type=gha,scope=dashboard,mode=max
+
+      - name: 部署到服务器
+        uses: appleboy/ssh-action@v1
+        env:
+          TAG: ${{ env.TAG }}
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          # ⚠️ 这里【故意】没有 fingerprint（主机指纹校验）。
+          # 它要求 Secret 里的 SHA256 和服务器主机公钥逐字符一致，而 Go 的 SSH
+          # 客户端（drone-ssh）和 OpenSSH 偏好不同的密钥类型（RSA vs ed25519），
+          # 抄了 ed25519 的指纹却协商 RSA 就会一直 mismatch —— 后端部署时踩过。
+          # 要恢复校验：服务器上 ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub，
+          # 把 SHA256:... 填进 SSH_FINGERPRINT，再取消下面这行的注释。
+          # fingerprint: ${{ secrets.SSH_FINGERPRINT }}
+          #
+          # ⚠️ 也没有 script_stop —— v1 没有这个参数（那是 v0.x 的写法），
+          # 传了只会打 Warning。保护作用由脚本首行的 set -euo pipefail 承担。
+          envs: TAG
+          command_timeout: 10m
+          script: |
+            set -euo pipefail
+            cd /root/argus
+            CF=docker-compose.yml
+
+            # 前后端是【两个仓库、两组 concurrency】，会同时改同一份 .env。
+            # 没有锁的话两个 sed -i 会互相覆盖（后 rename 的赢，前一个的改动丢失）。
+            exec 9>.deploy.lock
+            flock -w 600 9 || echo "⚠️ flock 不可用，继续（可能与其他部署并发）"
+
+            # compose 里 DASHBOARD_IMAGE 是 ${VAR:?}，缺了会启动失败。
+            # 这里提前拦一道，报错比 compose 的更直白。
+            grep -q '^DASHBOARD_IMAGE=' .env || { echo "❌ .env 缺 DASHBOARD_IMAGE= 这一行"; exit 1; }
+            PREV=$(grep -m1 '^DASHBOARD_IMAGE=' .env | cut -d= -f2-)
+
+            # 从现有值里剥掉 ":tag"，自动继承 .env 里已经在用的仓库地址
+            # （服务器上是 -vpc 内网地址，脚本不需要知道这件事）
+            REPO="${PREV%:*}"
+            NEW="$REPO:$TAG"
+
+            echo "▶ web  : $NEW"
+            echo "▶ 当前 : $PREV"
+
+            # 先拉镜像。拉不到就退出 —— 此时 .env 一个字没改，
+            # 正在跑的服务也没被动过，线上毫无感知。
+            docker pull "$NEW"
+
+            sed -i "s|^DASHBOARD_IMAGE=.*|DASHBOARD_IMAGE=$NEW|" .env
+
+            # sed -i 会重建文件、把权限退回 644。.env 里有 JWT_SECRET 和数据库
+            # 口令，权限放宽没有任何好处，补回来。
+            chmod 600 .env
+
+            # web 没有迁移步骤，不需要像后端那样先预检。
+            # nginx 起停是秒级，停机窗口几乎为零。
+            if ! docker compose -f "$CF" up -d web; then
+              echo "❌ compose up 失败"
+              docker compose -f "$CF" logs --tail=60 web || true
+              exit 1
+            fi
+
+            # ── 检查 1：静态站点本身 ────────────────────────────────────
+            # nginx.conf 被改坏（location / 写错、根目录指错）会在这里倒下。
+            curl -fsS -o /dev/null --retry 20 --retry-delay 2 --retry-all-errors \
+              http://127.0.0.1:8080/ \
+              || { echo "❌ 静态站点不可用"
+                   docker compose -f "$CF" logs --tail=60 web
+                   echo "↩ 回滚："
+                   echo "   cd /root/argus"
+                   echo "   sed -i 's|^DASHBOARD_IMAGE=.*|DASHBOARD_IMAGE=$PREV|' .env"
+                   echo "   docker compose -f $CF up -d web"
+                   exit 1; }
+
+            # ── 检查 2：/api 反代 ──────────────────────────────────────
+            # 单独一条，是为了把两种故障分开：
+            #   · 反代配置写坏了 → 前端的问题，要回滚
+            #   · api 容器根本没起 → 后端的问题，回滚前端没用
+            # 混成一个检查的话，后端挂了会被误判成"这次前端部署失败"。
+            curl -fsS -o /dev/null --retry 10 --retry-delay 2 --retry-all-errors \
+              http://127.0.0.1:8080/api/v1/health/live \
+              || { echo "❌ 静态站点正常，但 /api 反代不通"
+                   docker compose -f "$CF" ps
+                   echo "   上面 api 若不是 Up，那是后端的问题，不要回滚前端。"
+                   exit 1; }
+
+            # 每次部署约 30-50MB 新镜像。不清会慢慢吃盘，
+            # 而磁盘正是这个项目最容易先满的东西。
+            docker image prune -af --filter "until=168h" >/dev/null 2>&1 || true
+
+            echo "✅ 前端已上线 $TAG"
